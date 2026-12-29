@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { differenceInCalendarDays, format, parseISO, startOfToday, subDays } from 'date-fns'
+import {
+  addDays,
+  differenceInCalendarDays,
+  format,
+  parseISO,
+  startOfToday,
+  startOfWeek,
+  subDays,
+} from 'date-fns'
 import {
   AlertCircle,
   AlertTriangle,
@@ -74,20 +82,18 @@ function getAccuracyClass(accuracy: number | null): string {
 
 function extractDateOnly(dateStr: string | null | undefined): string | null {
   if (!dateStr) return null
-  const match = dateStr.trim().match(/^(\d{4}-\d{2}-\d{2})/)
-  return match ? match[1] : null
+  const normalized = dateStr.trim()
+  if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return normalized
+  try {
+    const parsed = parseISO(normalized)
+    return Number.isNaN(parsed.getTime()) ? null : format(parsed, 'yyyy-MM-dd')
+  } catch {
+    return null
+  }
 }
 
 function isSessionToday(session: StudySession, todayStr: string): boolean {
-  const raw = session.started_at || session.created_at
-  if (!raw) return false
-  try {
-    const parsed = parseISO(raw)
-    if (Number.isNaN(parsed.getTime())) return false
-    return format(parsed, 'yyyy-MM-dd') === todayStr
-  } catch {
-    return false
-  }
+  return extractDateOnly(session.started_at || session.created_at) === todayStr
 }
 
 function formatDateBR(dateOnly: string): string {
@@ -130,7 +136,8 @@ export function DashboardView({
   const [refreshing, setRefreshing] = useState(false)
   const [errors, setErrors] = useState<string[]>([])
   const [showAllSuggestions, setShowAllSuggestions] = useState(false)
-  const [hoursPeriod, setHoursPeriod] = useState<'7' | '30' | 'all'>('7')
+  const [hoursPeriod, setHoursPeriod] = useState<'today' | 'week' | '30' | 'all' | 'date'>('today')
+  const [specificDate, setSpecificDate] = useState(() => format(new Date(), 'yyyy-MM-dd'))
 
   const fetchDashboardData = useCallback(async () => {
     if (!supabase) {
@@ -229,33 +236,84 @@ export function DashboardView({
   const todayDate = startOfToday()
   const todayStr = format(todayDate, 'yyyy-MM-dd')
   const todayFormatted = format(todayDate, 'dd/MM/yyyy')
-  const hoursDistribution = useMemo(() => {
-    const cutoff = hoursPeriod === 'all'
-      ? null
-      : format(subDays(todayDate, hoursPeriod === '7' ? 6 : 29), 'yyyy-MM-dd')
-    const totalsBySubject = new Map<string, number>()
-
-    for (const session of sessions) {
+  const hoursPeriodSessions = useMemo(() => {
+    const weekStart = format(startOfWeek(todayDate, { weekStartsOn: 1 }), 'yyyy-MM-dd')
+    const thirtyDayStart = format(subDays(todayDate, 29), 'yyyy-MM-dd')
+    return sessions.filter((session) => {
       const sessionDate = extractDateOnly(session.started_at || session.created_at)
-      if (!sessionDate || (cutoff && sessionDate < cutoff) || session.duration_seconds <= 0) continue
-      const subjectId = session.subject_id ?? 'unassigned'
-      totalsBySubject.set(subjectId, (totalsBySubject.get(subjectId) ?? 0) + session.duration_seconds)
+      if (!sessionDate) return false
+      if (hoursPeriod === 'today') return sessionDate === todayStr
+      if (hoursPeriod === 'date') return sessionDate === specificDate
+      if (hoursPeriod === 'week') return sessionDate >= weekStart && sessionDate <= todayStr
+      if (hoursPeriod === '30') return sessionDate >= thirtyDayStart && sessionDate <= todayStr
+      return true
+    })
+  }, [hoursPeriod, sessions, specificDate, todayDate, todayStr])
+
+  const hoursDistribution = useMemo(() => {
+    const totalsBySubjectAndTopic = new Map<string, {
+      subjectId: string | null
+      topicId: string | null
+      seconds: number
+    }>()
+
+    for (const session of hoursPeriodSessions) {
+      if (session.duration_seconds <= 0) continue
+      const key = `${session.subject_id ?? 'unassigned'}:${session.topic_id ?? 'no-topic'}`
+      const group = totalsBySubjectAndTopic.get(key) ?? {
+        subjectId: session.subject_id,
+        topicId: session.topic_id,
+        seconds: 0,
+      }
+      group.seconds += session.duration_seconds
+      totalsBySubjectAndTopic.set(key, group)
     }
 
-    const totalSeconds = Array.from(totalsBySubject.values()).reduce((sum, seconds) => sum + seconds, 0)
-    const segments = Array.from(totalsBySubject, ([subjectId, seconds]) => {
-      const subject = subjectId === 'unassigned' ? null : subjects.find((item) => item.id === subjectId)
+    const totalSeconds = Array.from(totalsBySubjectAndTopic.values()).reduce((sum, group) => sum + group.seconds, 0)
+    const segments = Array.from(totalsBySubjectAndTopic, ([id, group]) => {
+      const subject = group.subjectId ? subjects.find((item) => item.id === group.subjectId) : null
+      const topic = group.topicId ? topics.find((item) => item.id === group.topicId) : null
       return {
-        id: subjectId,
-        name: subject?.name ?? 'Sem matéria',
+        id,
+        name: topic ? `${subject?.name ?? 'Sem matéria'} · ${topic.name}` : subject?.name ?? 'Sem matéria',
         color: subject?.color || '#64748b',
-        seconds,
-        percentage: totalSeconds > 0 ? (seconds / totalSeconds) * 100 : 0,
+        seconds: group.seconds,
+        percentage: totalSeconds > 0 ? (group.seconds / totalSeconds) * 100 : 0,
       }
     }).sort((a, b) => b.seconds - a.seconds)
 
-    return { totalSeconds, segments }
-  }, [hoursPeriod, sessions, subjects, todayDate])
+    return { totalSeconds, sessionCount: hoursPeriodSessions.length, segments }
+  }, [hoursPeriodSessions, subjects, topics])
+
+  const dailyHours = useMemo(() => {
+    if (hoursPeriod !== 'week' && hoursPeriod !== '30') return []
+    const firstDay = hoursPeriod === 'week'
+      ? startOfWeek(todayDate, { weekStartsOn: 1 })
+      : subDays(todayDate, 29)
+    const numberOfDays = hoursPeriod === 'week' ? 7 : 30
+    const totals = new Map<string, number>()
+
+    for (const session of hoursPeriodSessions) {
+      const sessionDate = extractDateOnly(session.started_at || session.created_at)
+      if (sessionDate) totals.set(sessionDate, (totals.get(sessionDate) ?? 0) + Math.max(0, session.duration_seconds))
+    }
+
+    return Array.from({ length: numberOfDays }, (_, index) => {
+      const date = addDays(firstDay, index)
+      const key = format(date, 'yyyy-MM-dd')
+      return { key, label: format(date, 'dd/MM'), seconds: totals.get(key) ?? 0 }
+    })
+  }, [hoursPeriod, hoursPeriodSessions, todayDate])
+
+  const selectedPeriodLabel = hoursPeriod === 'today'
+    ? 'hoje'
+    : hoursPeriod === 'week'
+      ? 'nesta semana'
+      : hoursPeriod === '30'
+        ? 'nos últimos 30 dias'
+        : hoursPeriod === 'date'
+          ? `em ${formatDateBR(specificDate)}`
+          : 'no histórico'
 
   const subjectById = useMemo(() => {
     const map = new Map<string, Subject>()
@@ -265,7 +323,6 @@ export function DashboardView({
 
   const todayMetrics = useMemo(() => {
     const todaySessions = sessions.filter((s) => isSessionToday(s, todayStr))
-    const secondsToday = todaySessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0)
     const questionsToday = todaySessions.reduce((acc, s) => acc + (s.questions_done || 0), 0)
     const correctToday = todaySessions.reduce((acc, s) => acc + (s.questions_correct || 0), 0)
     const dailyGoal = subjects.reduce((acc, s) => acc + (s.target_daily_questions || 0), 0)
@@ -285,8 +342,6 @@ export function DashboardView({
     const overallAccuracy = getAccuracy(totalQuestions, totalCorrect)
 
     return {
-      sessionCountToday: todaySessions.length,
-      secondsToday,
       questionsToday,
       correctToday,
       dailyGoal,
@@ -485,20 +540,20 @@ export function DashboardView({
         {/* Tempo estudado hoje */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Tempo estudado hoje</span>
+            <span>Tempo estudado {selectedPeriodLabel}</span>
             <Clock className="w-4 h-4 text-blue-400" />
           </div>
           <div>
             <div className="text-2xl font-bold font-mono tracking-tight text-slate-100 tabular-nums">
-              {loading ? '—' : formatDurationHM(todayMetrics.secondsToday)}
+              {loading ? '—' : formatDurationHM(hoursDistribution.totalSeconds)}
             </div>
             <div className="text-[11px] text-slate-500 mt-0.5">
               {loading
                 ? 'Carregando...'
-                : todayMetrics.sessionCountToday === 0
-                  ? 'Nenhuma sessão hoje ainda'
-                  : `${todayMetrics.sessionCountToday} ${
-                      todayMetrics.sessionCountToday === 1 ? 'sessão registrada' : 'sessões registradas'
+                : hoursDistribution.sessionCount === 0
+                  ? `Nenhuma sessão registrada ${selectedPeriodLabel}`
+                  : `${hoursDistribution.sessionCount} ${
+                      hoursDistribution.sessionCount === 1 ? 'sessão registrada' : 'sessões registradas'
                     }`}
             </div>
           </div>
@@ -639,13 +694,15 @@ export function DashboardView({
         <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
           <div>
             <h3 className="text-base font-semibold text-slate-100">Distribuição de Horas Estudadas</h3>
-            <p className="text-xs text-slate-400 mt-1">Tempo registrado por matéria</p>
+            <p className="text-xs text-slate-400 mt-1">Tempo registrado por matéria e assunto</p>
           </div>
-          <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-1">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">
             {([
-              { value: '7', label: '7 dias' },
+              { value: 'today', label: 'Hoje' },
+              { value: 'week', label: 'Semana' },
               { value: '30', label: '30 dias' },
               { value: 'all', label: 'Tudo' },
+              { value: 'date', label: 'Dia específico' },
             ] as const).map((period) => (
               <button
                 key={period.value}
@@ -660,6 +717,16 @@ export function DashboardView({
                 {period.label}
               </button>
             ))}
+            {hoursPeriod === 'date' && (
+              <input
+                aria-label="Selecionar dia específico"
+                type="date"
+                value={specificDate}
+                max={todayStr}
+                onChange={(event) => setSpecificDate(event.target.value)}
+                className="px-2 py-1.5 rounded-md bg-slate-900 border border-slate-700 text-xs text-slate-200 [color-scheme:dark]"
+              />
+            )}
           </div>
         </div>
 
@@ -670,55 +737,82 @@ export function DashboardView({
           </div>
         ) : hoursDistribution.totalSeconds === 0 ? (
           <div className="min-h-36 flex items-center justify-center text-sm text-slate-500">
-            Nenhum tempo estudado neste período.
+            {hoursPeriod === 'date'
+              ? 'Nenhuma hora registrada nesta data.'
+              : 'Nenhuma hora registrada neste período.'}
           </div>
         ) : (
-          <div className="flex flex-col sm:flex-row items-center gap-6">
-            <div className="relative w-40 h-40 shrink-0" role="img" aria-label="Gráfico de rosca do tempo estudado por matéria">
-              <svg viewBox="0 0 120 120" className="w-full h-full -rotate-90">
-                <circle cx="60" cy="60" r="48" fill="none" stroke="#1e293b" strokeWidth="14" />
-                {(() => {
-                  const circumference = 2 * Math.PI * 48
-                  let offset = 0
-                  return hoursDistribution.segments.map((segment) => {
-                    const length = (segment.percentage / 100) * circumference
-                    const circle = (
-                      <circle
-                        key={segment.id}
-                        cx="60"
-                        cy="60"
-                        r="48"
-                        fill="none"
-                        stroke={segment.color}
-                        strokeWidth="14"
-                        strokeDasharray={`${length} ${circumference - length}`}
-                        strokeDashoffset={-offset}
-                      />
-                    )
-                    offset += length
-                    return circle
-                  })
-                })()}
-              </svg>
-              <div className="absolute inset-0 flex flex-col items-center justify-center">
-                <span className="text-[10px] text-slate-500 uppercase tracking-wide">Total</span>
-                <span className="font-mono text-lg font-bold tabular-nums text-slate-100">
-                  {formatDurationHM(hoursDistribution.totalSeconds)}
-                </span>
-                <span className="text-[10px] text-slate-500">HH:MM</span>
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row items-center gap-6">
+              <div className="relative w-40 h-40 shrink-0" role="img" aria-label="Gráfico de rosca do tempo estudado por matéria e assunto">
+                <svg viewBox="0 0 120 120" className="w-full h-full -rotate-90">
+                  <circle cx="60" cy="60" r="48" fill="none" stroke="#1e293b" strokeWidth="14" />
+                  {(() => {
+                    const circumference = 2 * Math.PI * 48
+                    let offset = 0
+                    return hoursDistribution.segments.map((segment) => {
+                      const length = (segment.percentage / 100) * circumference
+                      const circle = (
+                        <circle
+                          key={segment.id}
+                          cx="60"
+                          cy="60"
+                          r="48"
+                          fill="none"
+                          stroke={segment.color}
+                          strokeWidth="14"
+                          strokeDasharray={`${length} ${circumference - length}`}
+                          strokeDashoffset={-offset}
+                        />
+                      )
+                      offset += length
+                      return circle
+                    })
+                  })()}
+                </svg>
+                <div className="absolute inset-0 flex flex-col items-center justify-center">
+                  <span className="text-[10px] text-slate-500 uppercase tracking-wide">Total</span>
+                  <span className="font-mono text-lg font-bold tabular-nums text-slate-100">
+                    {formatDurationHM(hoursDistribution.totalSeconds)}
+                  </span>
+                  <span className="text-[10px] text-slate-500">HH:MM</span>
+                </div>
+              </div>
+
+              <div className="w-full min-w-0 space-y-2">
+                {hoursDistribution.segments.map((segment) => (
+                  <div key={segment.id} className="flex items-center gap-2.5 text-sm">
+                    <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: segment.color }} />
+                    <span className="min-w-0 flex-1 truncate text-slate-300">{segment.name}</span>
+                    <span className="font-mono tabular-nums text-slate-200">{formatDurationHM(segment.seconds)}</span>
+                    <span className="w-12 text-right text-xs tabular-nums text-slate-500">{segment.percentage.toFixed(1)}%</span>
+                  </div>
+                ))}
               </div>
             </div>
 
-            <div className="w-full min-w-0 space-y-2">
-              {hoursDistribution.segments.map((segment) => (
-                <div key={segment.id} className="flex items-center gap-2.5 text-sm">
-                  <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: segment.color }} />
-                  <span className="min-w-0 flex-1 truncate text-slate-300">{segment.name}</span>
-                  <span className="font-mono tabular-nums text-slate-200">{formatDurationHM(segment.seconds)}</span>
-                  <span className="w-12 text-right text-xs tabular-nums text-slate-500">{segment.percentage.toFixed(1)}%</span>
+            {dailyHours.length > 0 && (
+              <div className="border-t border-slate-800 pt-4">
+                <p className="text-xs text-slate-400 mb-3">Horas por dia</p>
+                <div className="overflow-x-auto">
+                  <div className={`h-28 flex items-end gap-1.5 ${hoursPeriod === '30' ? 'min-w-[640px]' : 'min-w-full'}`}>
+                    {(() => {
+                      const maxSeconds = Math.max(...dailyHours.map((day) => day.seconds), 1)
+                      return dailyHours.map((day) => (
+                        <div key={day.key} className="flex-1 h-full min-w-0 flex flex-col items-center justify-end gap-1">
+                          <div
+                            className={`w-full max-w-5 rounded-t-sm ${day.seconds > 0 ? 'bg-blue-500' : 'bg-slate-800'}`}
+                            style={{ height: `${day.seconds > 0 ? Math.max(4, (day.seconds / maxSeconds) * 76) : 3}px` }}
+                            title={`${day.label}: ${formatDurationHM(day.seconds)}`}
+                          />
+                          <span className="text-[9px] text-slate-500 whitespace-nowrap">{day.label}</span>
+                        </div>
+                      ))
+                    })()}
+                  </div>
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
           </div>
         )}
       </section>
